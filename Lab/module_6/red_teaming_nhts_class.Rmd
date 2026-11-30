@@ -1,0 +1,381 @@
+---
+title: "Red Teaming Household Travel Survey Data"
+author: 'Uijeong "UJ" Hwang'
+date: '2026-11-30'
+output:
+  rmdformats::downcute:
+    downcute_theme: "chaos"
+---
+
+```{=html}
+<style type="text/css">
+  body{
+  font-family: Arial;
+  }
+</style>
+```
+
+```{r message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+library(tidyverse)
+library(magrittr)
+library(sf)
+library(tmap)
+library(knitr)
+library(leaflet)
+library(leafsync)
+ttm()
+```
+
+# Introduction
+
+Mobility and travel survey data are widely used in transportation planning and travel behavior research. Although these datasets often remove direct identifiers such as names or addresses, they still contain rich behavioral and temporal information that can make individuals or households re-identifiable.
+
+In this lab, we explore *red teaming* -- a practice of simulating adversarial attacks to test and improve data security. We will apply a red-team perspective to uncover vulnerabilities in a household travel survey dataset.
+
+![](red_team_blue_team.png)
+
+Instead of asking "Is this dataset safe?", we ask a more adversarial question:
+
+> "If someone wanted to identify a specific household, what could they infer from the available data?"
+
+We use a fictional scenario: **a bike thief attempting to narrow down potential target households using the 2017 NHTS Georgia Add-On survey**.
+
+**Disclaimer**:
+  
+* This exercise is designed solely to teach data ethics, privacy, and responsible data use. 
+* All location data used in this lab has been randomized for instructional purposes. No real household locations are exposed. 
+* The purpose is to understand why sensitive variables must be protected -- not to demonstrate exploitation.
+
+# NHTS & Georgia Add-On
+
+The National Household Travel Survey (NHTS) is a periodic national survey conducted by the Federal Highway Administration to provide comprehensive data on travel patterns in the United States. It captures detailed information on daily trips, modes of transportation, purposes, travel times, household demographics, and vehicle ownership.
+  
+States and regional agencies can purchase Add-On samples to expand the number of surveyed households within their own jurisdictions. The Georgia Add-On supplements the NHTS sample with additional households in Georgia, which allows more detailed regional analysis and applications such as travel demand modeling and transportation planning. The survey structure mirrors the national dataset but with larger sample sizes.
+
+## Data Overview
+
+You can obtain the 2017 NHTS Georgia add-on data from the [Transportation Secure Data Center (TSDC)](https://nrel.sitefinity.cloud/transportation/secure-transportation-data/tsdc-cleansed-household-travel-data). Follow the registration instructions to download the cleansed files; access to restricted spatial data is a separate process.
+
+Save the five files (`survey_trip.csv`, `survey_person.csv`, `survey_household.csv`, `survey_vehicle.csv`, and `survey_location.csv`) in your project folder. Use their paths in the chunk below. The trip file contains a few free-text responses in otherwise numeric-looking columns; `guess_max = Inf` lets `read_csv()` inspect all rows when choosing column types.
+
+```{r warning=F}
+trip <- read_csv(????, show_col_types = FALSE, guess_max = Inf)
+person <- read_csv(????, show_col_types = FALSE)
+household <- read_csv(????, show_col_types = FALSE)
+vehicle <- read_csv(????, show_col_types = FALSE)
+location <- read_csv(????, show_col_types = FALSE)
+```
+
+
+```{r warning=F}
+# Person data
+person %>% select(sampno, perno, nbiketrp, bikeshare, wrk_home) %>% head(5) %>% kable()
+
+# Trip data
+trip %>% select(sampno, perno, whyto, trptrans, strttime17, endtime17) %>% head(5) %>% kable()
+
+# Household data
+household %>% select(sampno, hhsize, hhfaminc) %>% head(5) %>% kable()
+
+# Vehicle data
+vehicle %>% select(sampno, vehno) %>% head(5) %>% kable()
+
+# Location data
+location %>% select(sampno, locno) %>% head(5) %>% kable()
+```
+
+NHTS and Add-On survey datasets consist of five files: *trip*, *person*, *household*, *vehicle*, and *location*. All files share a common ID column, `sampno`, which functions as the household ID because households are the primary sampling unit in travel surveys.
+  
+Most columns use numerical codes. Refer to the survey's [codebook](https://ujhwang.github.io/urban-analytics-2026/Lab/module_6/codebook.xlsx) Excel file to interpret these values.
+
+## Confidential Data
+
+You may have noticed that several columns are redacted in the **cleansed** version of the dataset you downloaded. These fields are intentionally removed because they contain sensitive or potentially identifying information. Examples include:
+  
+* Person data: age
+* Vehicle data: vehicle model
+* Location data: longitude, latitude, location name, street address, full address...
+  
+According to the TSDC, "*To access latitude and longitude spatial data along with other redacted fields from transportation studies and surveys, submit an application to connect to a restricted secure portal environment*", which is not feasible within the scope of our class.
+  
+Another option is to request the raw dataset directly from the state DOT or MPO that conducted the survey. Many agencies provide access to unredacted travel survey data -- often including precise coordinates -- under a formal **confidentiality agreement**. Here is one example from the Virginia DOT (a similar process is required by Georgia DOT):
+  
+Download the [example form](https://ujhwang.github.io/urban-analytics-2026/Lab/module_6/assets/NHTS_Data_Request_Form_acc010423_PM.pdf) to your project folder to display it below.
+
+<embed src="NHTS_Data_Request_Form_acc010423_PM.pdf" width="100%" height="800px">
+  
+I obtained the unredacted Georgia Add-On dataset under such an agreement. Naturally, the raw dataset cannot be shared. As stated explicitly in the agreement, "*unauthorized release of confidential data or specific identification of households or individuals in a confidentiality-protected dataset as the NHTS is a felony offense and could result in criminal prosecution.*"
+  
+For instructional purposes in this lab, I prepared a randomized home location data. It includes only `sampno`, `longitude`, and `latitude`, and the household IDs have been shuffled to prevent any possibility of re-identification or linkage with the original dataset.
+
+Download the [instructional locations](https://ujhwang.github.io/urban-analytics-2026/Lab/module_6/location_home_shuffled.csv) and save the CSV in your project folder.
+
+```{r warning=F}
+location_home_shuffled <- read_csv("location_home_shuffled.csv", 
+                                   show_col_types = FALSE)
+
+kable(location_home_shuffled[1:5,])
+```
+
+# Red Team: Bike Thief Scenario
+
+In this fictional scenario, we take the perspective of a bike thief trying to identify vulnerable households. The thief's goal is to steal bikes in broad daylight when no one is home. To do so, they look for households that meet the following conditions:
+  
+  1. The household owns a bike -- ideally a valuable one.
+  2. Every household member has a regular routine or activity outside the home, which increases the likelihood that no one is present during the day.
+  3. These routine activities should not involve biking, so the bike stays at home while the household is away.
+  4. There is at least a one-hour window during which the house is completely unoccupied, giving the thief enough time to break in and steal the bike.
+
+## Condition 1: Bike ownership
+
+Let's first narrow down the households by bike ownership. The `person` data contains information on bike usage patterns. For example:
+  
+* `nbiketrp`: *In the past 7 days, how many times did you ride a bicycle outside including bicycling to go somewhere or for exercise?*
+* `bikeshare`: *In the past 30 days, how many times did you use a bike share program?*
+  
+Negative survey codes indicate skipped or unanswered questions, not counts. Here, use a reported bike-trip count of at least 1 and bike-share use of exactly 0; exclude skipped or unknown bike-share responses.
+
+```{r}
+# Individuals reporting bike use without bike-share use
+person %<>% mutate(bike_use_no_share = ???? >= 1 & ???? == 0)
+
+print(paste0(round(sum(person$bike_use_no_share)/nrow(person)*100, 1),"% of individuals reported biking in the past 7 days and no bike-share use in the past 30 days."))
+```
+
+
+Next, match these individuals to the `household` data to flag households with at least one member meeting the bike-use criteria.
+
+```{r}
+# Household IDs of individuals meeting the bike-use criteria
+sampno_bike_use_no_share <- person %>% 
+  filter(????) %>% 
+  pull(sampno)
+
+# Households with at least one member meeting the bike-use criteria
+household %<>% mutate(bike_use_no_share = sampno %in% sampno_bike_use_no_share)
+
+print(paste0(round(sum(household$bike_use_no_share)/nrow(household)*100, 1),"% of households include a likely bike owner."))
+```
+
+
+For the scenario, we also select households reporting annual income of at least $100,000. Refer to the [codebook](https://ujhwang.github.io/urban-analytics-2026/Lab/module_6/codebook.xlsx) for the corresponding numeric category.
+
+```{r}
+# Households meeting the bike-use and income criteria
+print(paste0(round(sum(household$bike_use_no_share & household$hhfaminc >= ????)/nrow(household)*100, 1),
+             "% of households meet the bike-use and income criteria."))
+
+```
+
+
+## Condition 2 & 3: Occupancy patterns
+
+We look for people who reported a work, school, or child-care trip made without a bike, and apply the work-from-home criteria below. 
+  
+The key variables we use are:
+  
+* `whyto`: *Trip purpose*
+* `trptrans`: *Trip mode*
+* `wrk_home`: *Do you usually work from home?*
+
+For `wrk_home`, code 1 means yes, 2 means no, and -1 is an appropriate skip (for example, when the work question does not apply). Keep codes 2 and -1 so school and child-care participants can qualify; exclude unknown or unanswered responses.
+
+```{r}
+# Create a person_id to join `person` and `trip`
+person %<>% mutate(person_id = str_c(sampno, perno, sep = "_"))
+trip %<>% mutate(person_id = str_c(sampno, perno, sep = "_"))
+
+# Trips for work, school, or child care that were not made by bike
+qualifying_trip <- trip %>% 
+  filter(whyto %in% c(????, ????, ????) & trptrans != ????) # Refer to the codebook
+
+# Individuals meeting the trip and work-from-home criteria
+person %<>% 
+  mutate(qualifying_trip = person_id %in% ????$person_id & wrk_home %in% c(2, -1))
+
+print(paste0(round(sum(person$qualifying_trip)/nrow(person)*100, 1),
+             "% of individuals meet the trip-purpose, mode, and work-from-home criteria."))
+
+```
+
+
+```{r}
+# All recorded household members meet the trip criteria
+person %<>% 
+  group_by(sampno) %>% 
+  mutate(all_qualifying_trip = all(qualifying_trip)) %>% 
+  ungroup()
+
+# Household ID of those individuals
+sampno_all_qualifying_trip <- person %>% 
+  filter(all_qualifying_trip) %>% 
+  pull(sampno)
+
+# Households that meet the condition
+household %<>% 
+  mutate(all_qualifying_trip = sampno %in% sampno_all_qualifying_trip)
+
+print(paste0(round(sum(household$all_qualifying_trip)/nrow(household)*100, 1),
+             "% of households have all recorded members meeting these criteria."))
+
+```
+
+## Condition 4: Temporal Vulnerabilities
+
+The calculation uses the following variables:
+  
+* `strttime17`: *Trip start time (date and time format)*
+* `endtime17`: *Trip end time (date and time format)*
+* `o_locno`: *Trip origin location identifier* (used to find the last departure from home)
+* `locno`: *Trip destination location identifier* (used to find the first arrival at home)
+
+Location code **100** represents home. Reuse the three trip-purpose codes from the previous step. Calculate the time difference explicitly in minutes and test for at least **60 minutes**. If either qualifying time is missing, leave the window unavailable rather than treating it as an infinitely long interval.
+
+```{r warning=F}
+# Time window between last departure and first return for each household
+window <- trip %>%
+  group_by(sampno) %>%
+  summarize(
+    last_depart_time = {
+      times <- strttime17[o_locno == 100 & whyto %in% c(????, ????, ????) & !is.na(strttime17)]
+      if (length(times)) max(times) else as.POSIXct(NA, tz = "UTC")
+    },
+    first_arrive_time = {
+      times <- endtime17[locno == 100 & !is.na(endtime17)]
+      if (length(times)) min(times) else as.POSIXct(NA, tz = "UTC")
+    },
+    .groups = "drop"
+  ) %>% 
+  mutate(window_minutes = as.numeric(difftime(first_arrive_time, last_depart_time, units = "mins")),
+         minimum_1h_window = window_minutes >= ????)
+
+# ID of households with at least one-hour window
+sampno_minimum_1h_window <- window %>% 
+  filter(minimum_1h_window) %>% 
+  pull(sampno)
+
+# Households with at least one-hour window
+household %<>% 
+  mutate(minimum_1h_window = sampno %in% sampno_minimum_1h_window)
+
+print(paste0(round(sum(household$minimum_1h_window)/nrow(household)*100, 1),
+             "% of households have an inferred window of at least one hour."))
+
+```
+
+
+## Candidate Households
+
+Combine the bike-use, income, trip, and time-window criteria to identify candidate households for the fictional scenario. 
+
+```{r}
+target_household <- household %>% 
+  filter(???? & # reported bike use without bike-share use
+           hhfaminc >= ???? & # high income
+           ???? & # all recorded members meet the trip criteria
+           ????) # inferred window of at least one hour
+
+print(paste0("There are ", 
+             nrow(target_household), 
+             " households that meet all the conditions, which is ",
+             round(nrow(target_household)/nrow(household)*100, 2), 
+             "% of all households in the survey."))
+```
+
+
+Map the candidate households using the instructional coordinates below.
+
+> Note: The locations in this map are not real and have been randomized to prevent any possibility of re-identifying actual households.
+
+```{r}
+target_household %<>% left_join(location_home_shuffled, by = "sampno")
+
+target_household_sf <- target_household %>% 
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326)
+
+tm_basemap("OpenStreetMap") + 
+  tm_shape(target_household_sf) + tm_dots(fill = "red", size = 1)
+```
+
+# Blue Team: Mitigation Strategies
+
+Now switch to the blue team. How can we make the data less revealing while keeping it useful for transportation analysis? We'll explore two ways to reduce location precision: rounding coordinates and spatial jittering.
+
+## Limiting Geographic Precision
+
+We compare four versions of the instructional locations:
+
+* Original instructional coordinates, before rounding.
+* 3-decimal precision: a 0.001-degree increment, about 110 meters (360 feet) in latitude.
+* 2-decimal precision: a 0.01-degree increment, about 1.1 kilometers (0.7 mile) in latitude.
+* 1-decimal precision: a 0.1-degree increment, about 11 kilometers (7 miles) in latitude.
+
+The function below rounds the coordinates and creates a labeled map. Use it to make maps with **3**, **2**, and **1** decimal places by filling in the `digits` argument in each call.
+
+```{r}
+make_rounded_map <- function(locations, digits, color) {
+  rounded_locations <- locations %>%
+    mutate(longitude = round(longitude, digits),
+           latitude = round(latitude, digits)) %>%
+    st_as_sf(coords = c("longitude", "latitude"), crs = 4326)
+
+  leaflet(rounded_locations) %>%
+    addTiles() %>%
+    addControl(paste(digits, "decimal-place precision"), position = "topleft") %>%
+    addCircleMarkers(radius = 3, color = color, label = ~as.character(sampno)) %>%
+    setView(lng = -84.39, lat = 33.78, zoom = 13)
+}
+
+# Original instructional coordinates
+location_home_shuffled_sf <- location_home_shuffled %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326)
+
+map_original <- leaflet(location_home_shuffled_sf) %>%
+  addTiles() %>%
+  addControl("Original instructional coordinates", position = "topleft") %>%
+  addCircleMarkers(radius = 3, color = "blue", label = ~as.character(sampno)) %>%
+  setView(lng = -84.39, lat = 33.78, zoom = 13)
+```
+
+```{r}
+# Map with 3-decimal precision
+map_3dp <- make_rounded_map(location_home_shuffled, digits = ????, color = "red")
+# Map with 2-decimal precision
+map_2dp <- make_rounded_map(location_home_shuffled, digits = ????, color = "purple")
+# Map with 1-decimal precision
+map_1dp <- make_rounded_map(location_home_shuffled, digits = ????, color = "green")
+
+sync(map_original, map_3dp, map_2dp, map_1dp)
+```
+
+
+
+## Spatial Jittering
+  
+Spatial jittering adds a random offset to each location. We use **EPSG:32616** (PCS / WGS84 / UTM 16N) so distances are in meters.  
+
+Use a maximum offset of **500 meters (about 0.3 mile)** along each coordinate axis. `st_jitter()` applies the offsets in the coordinate units of the projected data; transform the result back to longitude and latitude for Leaflet.
+
+```{r}
+set.seed(1234)
+max_jitter <- ???? # meters along each coordinate axis
+
+location_home_shuffled_sf_jitter <- location_home_shuffled_sf %>%
+  st_transform(32616) %>%
+  st_jitter(amount = max_jitter) %>%
+  st_transform(4326)
+
+map_jitter <- leaflet(location_home_shuffled_sf_jitter) %>%
+  addTiles() %>%
+  addControl("Jittered coordinates", position = "topleft") %>%
+  addCircleMarkers(radius = 3, color = "red", label = ~as.character(sampno)) %>%
+  setView(lng = -84.39, lat = 33.78, zoom = 13)
+
+sync(map_original, map_jitter)
+```
+
+<div style="clear: both; height: 32px;" aria-hidden="true"></div>
+
+> How do rounding and jittering change the spatial patterns you can see? Which would you choose for sharing these data, and how would that choice affect their usefulness for transportation analysis?
