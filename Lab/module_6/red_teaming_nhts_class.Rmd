@@ -34,7 +34,7 @@ Mobility and travel survey data are widely used in transportation planning and t
 
 In this lab, we explore *red teaming* -- a practice of simulating adversarial attacks to test and improve data security. We will apply a red-team perspective to uncover vulnerabilities in a household travel survey dataset.
 
-![](red_team_blue_team.png)
+![](https://ujhwang.github.io/urban-analytics-2026/Lab/module_6/red_team_blue_team.png)
 
 Instead of asking "Is this dataset safe?", we ask a more adversarial question:
 
